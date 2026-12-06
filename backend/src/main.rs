@@ -39,10 +39,12 @@ mod serving_types;
 mod shengji_handler;
 mod state_dump;
 mod utils;
+mod voice;
 mod wasm_rpc_handler;
 
 use serving_types::{CardsBlob, VersionedGame};
 use state_dump::InMemoryStats;
+use voice::VoiceStore;
 
 /// Our global unique user id counter.
 static NEXT_USER_ID: AtomicUsize = AtomicUsize::new(1);
@@ -113,6 +115,10 @@ async fn main() -> Result<(), anyhow::Error> {
     .unwrap();
 
     let (backend_storage, stats) = state_dump::load_state().await?;
+
+    // Optional per-room voice chat (manual Google Meet link, issue #521).
+    // In-memory only; a Meet link is per-session.
+    let voice_store = VoiceStore::new();
 
     tokio::task::spawn(periodically_dump_state(
         backend_storage.clone(),
@@ -195,7 +201,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let app = app
         .layer(cors)
         .layer(Extension(backend_storage))
-        .layer(Extension(stats));
+        .layer(Extension(stats))
+        .layer(Extension(voice_store));
 
     axum::Server::bind(&SocketAddr::from(([0, 0, 0, 0], 3030)))
         .serve(app.into_make_service())
@@ -251,6 +258,7 @@ async fn handle_websocket(
     ws: WebSocketUpgrade,
     Extension(backend_storage): Extension<HashMapStorage<VersionedGame>>,
     Extension(stats): Extension<Arc<Mutex<InMemoryStats>>>,
+    Extension(voice_store): Extension<VoiceStore>,
 ) -> impl IntoResponse {
     ws.on_upgrade(|ws| {
         let ws_id = NEXT_USER_ID.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +303,7 @@ async fn handle_websocket(
             debug!(logger_, "Ending rx task");
         });
 
-        shengji_handler::entrypoint(tx, rx2, ws_id, logger, backend_storage, stats)
+        shengji_handler::entrypoint(tx, rx2, ws_id, logger, backend_storage, stats, voice_store)
     })
 }
 

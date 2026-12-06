@@ -1535,6 +1535,29 @@
             }
           },
           "additionalProperties": false
+        },
+        {
+          "description": "Optional voice chat for the room (manual Google Meet, issue #521): the room's voice-chat link, if one is set, and the names of the players currently in voice chat. Broadcast on join and whenever the link or the in-voice list changes.",
+          "type": "object",
+          "required": ["Voice"],
+          "properties": {
+            "Voice": {
+              "type": "object",
+              "required": ["in_voice"],
+              "properties": {
+                "in_voice": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "link": {
+                  "type": ["string", "null"]
+                }
+              }
+            }
+          },
+          "additionalProperties": false
         }
       ]
     },
