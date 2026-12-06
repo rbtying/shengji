@@ -40,9 +40,11 @@ mod shengji_handler;
 mod state_dump;
 mod utils;
 mod wasm_rpc_handler;
+mod winner_board;
 
 use serving_types::{CardsBlob, VersionedGame};
 use state_dump::InMemoryStats;
+use winner_board::WinnerBoardStore;
 
 /// Our global unique user id counter.
 static NEXT_USER_ID: AtomicUsize = AtomicUsize::new(1);
@@ -114,9 +116,15 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let (backend_storage, stats) = state_dump::load_state().await?;
 
+    // Winner boards are loaded from disk (WINNER_BOARD_PATH, default
+    // ./winner_boards.json). A missing or corrupt file starts empty.
+    let winner_board_store =
+        WinnerBoardStore::load(ROOT_LOGGER.new(o!("component" => "winner_board")));
+
     tokio::task::spawn(periodically_dump_state(
         backend_storage.clone(),
         stats.clone(),
+        winner_board_store.clone(),
     ));
 
     let app = Router::new()
@@ -195,7 +203,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let app = app
         .layer(cors)
         .layer(Extension(backend_storage))
-        .layer(Extension(stats));
+        .layer(Extension(stats))
+        .layer(Extension(winner_board_store));
 
     axum::Server::bind(&SocketAddr::from(([0, 0, 0, 0], 3030)))
         .serve(app.into_make_service())
@@ -237,6 +246,7 @@ async fn get_stats(
 async fn periodically_dump_state(
     backend_storage: HashMapStorage<VersionedGame>,
     stats: Arc<Mutex<InMemoryStats>>,
+    winner_board_store: WinnerBoardStore,
 ) {
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
     loop {
@@ -244,6 +254,9 @@ async fn periodically_dump_state(
         let _ =
             state_dump::dump_state(Extension(backend_storage.clone()), Extension(stats.clone()))
                 .await;
+        // Best-effort rewrite of the winner boards, in case a game was
+        // recorded but the process crashed before its immediate save.
+        winner_board_store.save_to_disk();
     }
 }
 
@@ -251,6 +264,7 @@ async fn handle_websocket(
     ws: WebSocketUpgrade,
     Extension(backend_storage): Extension<HashMapStorage<VersionedGame>>,
     Extension(stats): Extension<Arc<Mutex<InMemoryStats>>>,
+    Extension(winner_board_store): Extension<WinnerBoardStore>,
 ) -> impl IntoResponse {
     ws.on_upgrade(|ws| {
         let ws_id = NEXT_USER_ID.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +309,15 @@ async fn handle_websocket(
             debug!(logger_, "Ending rx task");
         });
 
-        shengji_handler::entrypoint(tx, rx2, ws_id, logger, backend_storage, stats)
+        shengji_handler::entrypoint(
+            tx,
+            rx2,
+            ws_id,
+            logger,
+            backend_storage,
+            stats,
+            winner_board_store,
+        )
     })
 }
 

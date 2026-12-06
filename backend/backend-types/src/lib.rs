@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use shengji_core::{game_state, interactive};
+use shengji_core::{game_state, interactive, winner_board::RoomWinnerBoard};
 
 pub mod wasm_rpc;
 
@@ -30,6 +30,9 @@ pub enum GameMessage {
     },
     Kicked {
         target: String,
+    },
+    WinnerBoard {
+        board: RoomWinnerBoard,
     },
 }
 
