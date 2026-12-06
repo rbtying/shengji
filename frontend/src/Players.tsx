@@ -3,7 +3,9 @@ import * as React from "react";
 import classNames from "classnames";
 import { MovePlayerLeft, MovePlayerRight } from "./MovePlayerButton";
 import { Player } from "./gen-types";
+import { AppStateContext } from "./AppStateProvider";
 import { WebsocketContext } from "./WebsocketProvider";
+import Microphone from "./icons/Microphone";
 
 import type { JSX } from "react";
 
@@ -29,6 +31,26 @@ const Players = (props: IProps): JSX.Element => {
     name,
   } = props;
   const { send } = React.useContext(WebsocketContext);
+  const { state } = React.useContext(AppStateContext);
+  const voiceBadge = (p: Player): JSX.Element | null => {
+    if (!state.voice.in_voice.includes(p.name)) {
+      return null;
+    }
+    return (
+      <span
+        key={`voice-${p.id}`}
+        title="In voice chat"
+        style={{
+          display: "inline-block",
+          verticalAlign: "middle",
+          marginLeft: "0.25em",
+          color: "#2e7d32",
+        }}
+      >
+        <Microphone width="1em" />
+      </span>
+    );
+  };
 
   const makeDescriptor = (p: Player): Array<JSX.Element | string> => {
     if (p.metalevel <= 1) {
@@ -61,6 +83,10 @@ const Players = (props: IProps): JSX.Element => {
             }
             if (player.name === name) {
               descriptor.push(" (You!)");
+            }
+            const badge = voiceBadge(player);
+            if (badge !== null) {
+              descriptor.push(badge);
             }
 
             return (
@@ -96,6 +122,10 @@ const Players = (props: IProps): JSX.Element => {
 
             if (player.name === name) {
               descriptor.push(" (You!)");
+            }
+            const badge = voiceBadge(player);
+            if (badge !== null) {
+              descriptor.push(badge);
             }
 
             return (
