@@ -82,16 +82,18 @@ interface IProps {
   onClear: (period: PeriodKind) => void;
   onMerge: (keepName: string, mergeName: string) => void;
   onUndo: () => void;
+  onSettle: () => void;
 }
 
 const PERIOD_KINDS: PeriodKind[] = ["Month", "Quarter", "Year"];
 
 const WinnerBoardPane = (props: IProps): JSX.Element => {
-  const { board, ownName, onClear, onMerge, onUndo } = props;
+  const { board, ownName, onClear, onMerge, onUndo, onSettle } = props;
   const [selectedPeriod, setSelectedPeriod] =
     React.useState<PeriodKind>("Month");
   const [copied, setCopied] = React.useState<boolean | null>(null);
   const [clearArmed, setClearArmed] = React.useState<boolean>(false);
+  const [settleArmed, setSettleArmed] = React.useState<boolean>(false);
   const [undoArmed, setUndoArmed] = React.useState<boolean>(false);
   const [showRecent, setShowRecent] = React.useState<boolean>(false);
   const [showChampions, setShowChampions] = React.useState<boolean>(true);
@@ -128,6 +130,11 @@ const WinnerBoardPane = (props: IProps): JSX.Element => {
   React.useEffect(() => {
     setClearArmed(false);
   }, [selectedPeriod]);
+  // The settle confirm disarms when the board changes (a new game landed,
+  // or someone else settled), so it cannot settle a stale session.
+  React.useEffect(() => {
+    setSettleArmed(false);
+  }, [board]);
   // Merge candidates come from the year pool: it holds everyone who
   // played this year, while the selected period's pool may not.
   const yearPlayers = board?.year?.players ?? {};
@@ -161,6 +168,15 @@ const WinnerBoardPane = (props: IProps): JSX.Element => {
     }
     setClearArmed(false);
     onClear(selectedPeriod);
+  };
+
+  const handleSettle = (): void => {
+    if (!settleArmed) {
+      setSettleArmed(true);
+      return;
+    }
+    setSettleArmed(false);
+    onSettle();
   };
 
   const handleUndo = (): void => {
@@ -223,7 +239,17 @@ const WinnerBoardPane = (props: IProps): JSX.Element => {
                 ? `Click again to confirm clearing ${periodKindPhrase(selectedPeriod)}`
                 : `Clear ${periodKindPhrase(selectedPeriod)}'s board`}
             </button>
+            <button onClick={handleSettle} style={{ marginLeft: "1em" }}>
+              {settleArmed
+                ? "Click again to confirm settling tonight"
+                : "Settle tonight"}
+            </button>
           </div>
+          <p>
+            Settling awards session points by each player&apos;s level — highest
+            2, lowest 0, middle 1. If nobody settles tonight, the next game
+            after a 6-hour break settles it automatically.
+          </p>
           {lastMerge !== null ? (
             <div style={{ marginBottom: "0.5em" }}>
               Latest merge: {mergeSummaryText(lastMerge)}

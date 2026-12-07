@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use shengji_mechanics::types::{Card, PlayerID};
+use shengji_mechanics::types::{Card, Number, PlayerID, Rank};
 
 use crate::settings::GameMode;
 
@@ -246,6 +246,19 @@ pub struct RoomWinnerBoard {
     pub merges: Vec<MergeRecord>,
     /// Unix timestamp (seconds) of the last update.
     pub updated_at: u64,
+    /// Latest-known level (rank number from [`rank_level`]: 2..14, 15
+    /// for NoTrump) per player, from the most recent finished game they
+    /// played in this room. Session settlement tiers on these levels: a
+    /// player who left early keeps the level of their last game, and a
+    /// player who never finished a game has no entry and is excluded
+    /// from settlement. Persists with the board file across restarts.
+    pub latest_levels: HashMap<String, i8>,
+    /// Unix timestamp (seconds) of the last finished game recorded in
+    /// this room (0 when no game has been recorded yet).
+    pub last_game_at: u64,
+    /// Unix timestamp (seconds) of the last session settlement
+    /// (0 = never settled).
+    pub last_settle_at: u64,
 }
 
 impl Default for RoomWinnerBoard {
@@ -260,6 +273,9 @@ impl Default for RoomWinnerBoard {
             champions: Vec::new(),
             merges: Vec::new(),
             updated_at: 0,
+            latest_levels: HashMap::new(),
+            last_game_at: 0,
+            last_settle_at: 0,
         }
     }
 }
@@ -367,8 +383,9 @@ pub struct PlayerGameBoard {
     pub name: String,
     /// Trick points this player collected this game (5 = 5, 10/K = 10).
     pub points_collected: isize,
-    /// Tier points earned this game: Finding Friends 2/1/0, Tractor 1/0
-    /// (1 each on a tie).
+    /// Tier points earned this game: Tractor 1/0 (1 each on a tie).
+    /// Finding Friends awards 0 per game — its points come from the
+    /// session settlement (see [`session_tier_points`]).
     pub tier_points: i8,
     /// Whether this player's team won.
     pub won: bool,
@@ -399,9 +416,9 @@ pub fn points_collected(points: &HashMap<PlayerID, Vec<Card>>) -> HashMap<Player
 /// `compute_level_deltas`; both zero means the game ended in the "deadzone"
 /// (neither side leveled up), which counts as a tie in Tractor mode.
 ///
-/// - Finding Friends: tiers come purely from the distribution of trick
-///   points (see [`finding_friends_tiers`]); who won the game does not
-///   matter for tier points.
+/// - Finding Friends: 0 for everyone, every game. Its points are awarded
+///   once per session (one evening/day of play) by the final levels, via
+///   [`session_tier_points`]; per-game trick points do not count.
 /// - Tractor: the winning team scores 1 each, the losing team 0; on a tie
 ///   everybody scores 1.
 pub fn compute_tier_points(
@@ -418,64 +435,107 @@ pub fn compute_tier_points(
                 .map(|(id, _, won)| (*id, if tie || *won { 1 } else { 0 }))
                 .collect()
         }
-        GameMode::FindingFriends { .. } => finding_friends_tiers(
-            &scores
-                .iter()
-                .map(|(id, s, _)| (*id, *s))
-                .collect::<Vec<_>>(),
-        ),
+        GameMode::FindingFriends { .. } => scores.iter().map(|(id, _, _)| (*id, 0)).collect(),
     }
 }
 
-/// Tier points from a Finding Friends game's trick-point distribution.
+/// A rank as a level number: 2..14, with J = 11, Q = 12, K = 13, A = 14.
+/// `Number::as_u32` cannot be used here: it maps Ace to 1 (the card-face
+/// value), but as a level Ace is the highest number rank.
 ///
-/// The distinct scores, sorted high to low, are split into tiers:
-/// - 1 distinct score (everyone tied): everybody scores 1.
-/// - 2 distinct scores: the high tier scores 2, the low tier 0.
-/// - 3+ distinct scores: cut at the two largest gaps between adjacent
-///   distinct scores; tiers score 2 / 1 / 0 from the top. Players with the
-///   same score are never split across tiers.
-///
-/// When two gaps are equal, the later gap (lower-score side) is cut first,
-/// so the worked example `[100, 90, 40, 30]` tiers as `[100, 90] / [40] /
-/// [30]` rather than splitting the close pair at the top.
-fn finding_friends_tiers(scores: &[(PlayerID, isize)]) -> HashMap<PlayerID, i8> {
-    let mut out = HashMap::new();
-    let mut distinct: Vec<isize> = scores.iter().map(|(_, s)| *s).collect();
-    distinct.sort_unstable_by(|a, b| b.cmp(a));
-    distinct.dedup();
-
-    match distinct.len() {
-        0 => return out,
-        1 => {
-            for (id, _) in scores {
-                out.insert(*id, 1);
-            }
-            return out;
-        }
-        2 => {
-            for (id, s) in scores {
-                out.insert(*id, if *s == distinct[0] { 2 } else { 0 });
-            }
-            return out;
-        }
-        _ => {}
+/// `NoTrump` is above Ace (it is Ace's successor), so it maps to 15. A
+/// player's level only reaches NoTrump when the room's max rank is
+/// NoTrump (the default); from Ace the next step is NoTrump, and past
+/// NoTrump the level wraps back to 2 with the metalevel + 1. Settlement
+/// needs no special case for Ace: the anchor method just takes the
+/// highest level present, and several players at Ace all score 2.
+/// (The NoTrump wrap is a known limitation: see `new_rank` in
+/// `PlayerGameFinishedResult` — a wrapped 2 reads as a plain 2.)
+pub fn rank_level(rank: Rank) -> isize {
+    match rank {
+        Rank::Number(Number::Two) => 2,
+        Rank::Number(Number::Three) => 3,
+        Rank::Number(Number::Four) => 4,
+        Rank::Number(Number::Five) => 5,
+        Rank::Number(Number::Six) => 6,
+        Rank::Number(Number::Seven) => 7,
+        Rank::Number(Number::Eight) => 8,
+        Rank::Number(Number::Nine) => 9,
+        Rank::Number(Number::Ten) => 10,
+        Rank::Number(Number::Jack) => 11,
+        Rank::Number(Number::Queen) => 12,
+        Rank::Number(Number::King) => 13,
+        Rank::Number(Number::Ace) => 14,
+        Rank::NoTrump => 15,
     }
+}
 
-    // Gaps between adjacent distinct scores; gap i sits between
-    // distinct[i] and distinct[i + 1]. Take the two largest; on a tie prefer
-    // the later gap (lower-score side).
-    let mut gaps: Vec<(usize, isize)> = (0..distinct.len() - 1)
-        .map(|i| (i, distinct[i] - distinct[i + 1]))
-        .collect();
-    gaps.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    let mut cuts: Vec<usize> = gaps.iter().take(2).map(|(i, _)| *i).collect();
-    cuts.sort_unstable();
-
-    for (id, s) in scores {
-        let idx = distinct.iter().position(|d| d == s).unwrap();
-        let tier = cuts.iter().filter(|c| **c < idx).count();
-        out.insert(*id, [2, 1, 0][tier]);
+/// Tier points for one finished session (one evening/day of play) from
+/// each player's final level.
+///
+/// Three anchors: the highest level scores 2, the lowest scores 0, the
+/// median level scores 1. Anyone else takes the tier of the nearest
+/// anchor; when two anchors are equally near, the higher tier wins. The
+/// median is the middle value for an odd player count, and the average of
+/// the two middle values (possibly x.5) for an even count. Distances are
+/// compared doubled, so a fractional median stays exact.
+///
+/// - All levels tied: everybody scores 1.
+/// - A player exactly at the max scores 2, exactly at the min scores 0,
+///   exactly at the median scores 1 — even when two anchors coincide
+///   (e.g. the median equals the max), the extreme anchor wins.
+/// - The middle tier may be empty: a two-tier outcome (only 2s and 0s)
+///   is fine, e.g. half the players at one level and half at another.
+///
+/// Worked example (accepted by the group): levels `[5, 5, 6, 8, 8, 8, 8,
+/// 9]` tier as 9 -> 2, the 8s -> 1, 6 and the 5s -> 0 — the median is
+/// exactly 8, so the 8s take the middle tier.
+pub fn session_tier_points(levels: &[(String, isize)]) -> HashMap<String, i8> {
+    let mut out = HashMap::new();
+    if levels.is_empty() {
+        return out;
+    }
+    let mut values: Vec<isize> = levels.iter().map(|(_, l)| *l).collect();
+    values.sort_unstable();
+    let lo = values[0];
+    let hi = *values.last().unwrap();
+    if lo == hi {
+        for (name, _) in levels {
+            out.insert(name.clone(), 1);
+        }
+        return out;
+    }
+    // Twice the median: the middle value doubled (odd count), or the sum
+    // of the two middle values (even count, median may be x.5).
+    let n = values.len();
+    let two_mid = if n % 2 == 1 {
+        2 * values[n / 2]
+    } else {
+        values[n / 2 - 1] + values[n / 2]
+    };
+    for (name, level) in levels {
+        let tier = if *level == hi {
+            2
+        } else if *level == lo {
+            0
+        } else if 2 * *level == two_mid {
+            1
+        } else {
+            // Distances to the anchors, doubled so the (possibly
+            // fractional) median stays exact. Ties go to the higher tier.
+            let d_hi = 2 * (hi - *level);
+            let d_mid = (2 * *level - two_mid).abs();
+            let d_lo = 2 * (*level - lo);
+            let nearest = d_hi.min(d_mid).min(d_lo);
+            if nearest == d_hi {
+                2
+            } else if nearest == d_mid {
+                1
+            } else {
+                0
+            }
+        };
+        out.insert(name.clone(), tier);
     }
     out
 }
@@ -499,64 +559,126 @@ pub fn pick_champion(players: &HashMap<String, PlayerBoardStats>) -> Option<Play
 mod tests {
     use super::*;
 
-    fn ff_tiers(points: &[isize]) -> HashMap<PlayerID, i8> {
-        finding_friends_tiers(
-            &points
+    fn settle(levels: &[(&str, isize)]) -> HashMap<String, i8> {
+        session_tier_points(
+            &levels
                 .iter()
-                .enumerate()
-                .map(|(i, s)| (PlayerID(i), *s))
+                .map(|(n, l)| (n.to_string(), *l))
                 .collect::<Vec<_>>(),
         )
     }
 
     #[test]
-    fn finding_friends_plan_example() {
-        // Plan section 4.2.2: [100, 90, 40, 30] -> [100, 90] / [40] / [30].
-        let tiers = ff_tiers(&[100, 90, 40, 30]);
-        assert_eq!(tiers[&PlayerID(0)], 2);
-        assert_eq!(tiers[&PlayerID(1)], 2);
-        assert_eq!(tiers[&PlayerID(2)], 1);
-        assert_eq!(tiers[&PlayerID(3)], 0);
+    fn session_user_accepted_example() {
+        // Levels [5, 5, 6, 8, 8, 8, 8, 9]: the median is exactly 8, so
+        // 9 scores 2, the 8s score 1, 6 and the 5s score 0.
+        let tiers = settle(&[
+            ("A", 5),
+            ("B", 5),
+            ("C", 6),
+            ("D", 8),
+            ("E", 8),
+            ("F", 8),
+            ("G", 8),
+            ("H", 9),
+        ]);
+        assert_eq!(tiers["H"], 2);
+        for n in ["D", "E", "F", "G"] {
+            assert_eq!(tiers[n], 1);
+        }
+        assert_eq!(tiers["C"], 0);
+        assert_eq!(tiers["A"], 0);
+        assert_eq!(tiers["B"], 0);
     }
 
     #[test]
-    fn finding_friends_all_tied() {
-        let tiers = ff_tiers(&[50, 50, 50, 50]);
+    fn session_half_and_half_is_two_tiers() {
+        // Half the players at one level, half at another: only 2s and
+        // 0s, no middle tier — and that is fine.
+        let tiers = settle(&[("A", 8), ("B", 8), ("C", 8), ("D", 5), ("E", 5), ("F", 5)]);
+        assert_eq!(tiers["A"], 2);
+        assert_eq!(tiers["B"], 2);
+        assert_eq!(tiers["C"], 2);
+        assert_eq!(tiers["D"], 0);
+        assert_eq!(tiers["E"], 0);
+        assert_eq!(tiers["F"], 0);
+    }
+
+    #[test]
+    fn session_all_tied_scores_one_each() {
+        let tiers = settle(&[("A", 7), ("B", 7), ("C", 7), ("D", 7)]);
         assert!(tiers.values().all(|t| *t == 1));
     }
 
     #[test]
-    fn finding_friends_two_tiers() {
-        // Only two distinct scores: high tier 2, low tier 0.
-        let tiers = ff_tiers(&[80, 80, 20, 20]);
-        assert_eq!(tiers[&PlayerID(0)], 2);
-        assert_eq!(tiers[&PlayerID(1)], 2);
-        assert_eq!(tiers[&PlayerID(2)], 0);
-        assert_eq!(tiers[&PlayerID(3)], 0);
+    fn session_even_count_fractional_median() {
+        // Levels [5, 7, 9, 11]: the median is 8, the average of the two
+        // middle values.
+        let tiers = settle(&[("A", 5), ("B", 7), ("C", 9), ("D", 11)]);
+        assert_eq!(tiers["D"], 2);
+        assert_eq!(tiers["C"], 1);
+        assert_eq!(tiers["B"], 1);
+        assert_eq!(tiers["A"], 0);
     }
 
     #[test]
-    fn finding_friends_same_score_never_split() {
-        // 100, 100 and 0, 0 must stay in the same tier as their equals.
-        let tiers = ff_tiers(&[100, 100, 50, 0]);
-        assert_eq!(tiers[&PlayerID(0)], tiers[&PlayerID(1)]);
-        assert_eq!(tiers[&PlayerID(0)], 2);
-        assert_eq!(tiers[&PlayerID(2)], 1);
-        assert_eq!(tiers[&PlayerID(3)], 0);
+    fn session_fractional_median_x5() {
+        // Levels [5, 6, 8, 9]: the median is 7.5. 8 is equally near
+        // the max (9) and the median, so it rounds up to 2; 6 is
+        // equally near the median and the min (5), so it rounds up to 1.
+        let tiers = settle(&[("A", 5), ("B", 6), ("C", 8), ("D", 9)]);
+        assert_eq!(tiers["D"], 2);
+        assert_eq!(tiers["C"], 2);
+        assert_eq!(tiers["B"], 1);
+        assert_eq!(tiers["A"], 0);
     }
 
     #[test]
-    fn finding_friends_three_distinct_equal_gaps() {
-        let tiers = ff_tiers(&[90, 60, 30, 30]);
-        assert_eq!(tiers[&PlayerID(0)], 2);
-        assert_eq!(tiers[&PlayerID(1)], 1);
-        assert_eq!(tiers[&PlayerID(2)], 0);
-        assert_eq!(tiers[&PlayerID(3)], 0);
+    fn session_equidistant_goes_higher() {
+        // Levels [4, 6, 10, 12]: the median is 8. 10 is equally near
+        // the max (12) and the median; 6 is equally near the median and
+        // the min (4). Both round up.
+        let tiers = settle(&[("A", 4), ("B", 6), ("C", 10), ("D", 12)]);
+        assert_eq!(tiers["D"], 2);
+        assert_eq!(tiers["C"], 2);
+        assert_eq!(tiers["B"], 1);
+        assert_eq!(tiers["A"], 0);
     }
 
     #[test]
-    fn finding_friends_no_scores() {
-        assert!(ff_tiers(&[]).is_empty());
+    fn session_median_coincides_with_extremes() {
+        // Median equals the max: players at the max still score 2, and
+        // a player equally near all three anchors rounds up to 2.
+        let tiers = settle(&[("A", 10), ("B", 10), ("C", 10), ("D", 5), ("E", 0)]);
+        assert_eq!(tiers["A"], 2);
+        assert_eq!(tiers["D"], 2);
+        assert_eq!(tiers["E"], 0);
+        // Median equals the min: players at the min score 0, never 1.
+        let tiers = settle(&[("A", 13), ("B", 13), ("C", 8), ("D", 8), ("E", 8)]);
+        assert_eq!(tiers["A"], 2);
+        assert_eq!(tiers["C"], 0);
+    }
+
+    #[test]
+    fn session_no_levels() {
+        assert!(session_tier_points(&[]).is_empty());
+    }
+
+    #[test]
+    fn session_single_player_scores_one() {
+        let tiers = settle(&[("A", 7)]);
+        assert_eq!(tiers["A"], 1);
+    }
+
+    #[test]
+    fn rank_level_numbers() {
+        assert_eq!(rank_level(Rank::Number(Number::Two)), 2);
+        assert_eq!(rank_level(Rank::Number(Number::Five)), 5);
+        assert_eq!(rank_level(Rank::Number(Number::Jack)), 11);
+        assert_eq!(rank_level(Rank::Number(Number::Queen)), 12);
+        assert_eq!(rank_level(Rank::Number(Number::King)), 13);
+        assert_eq!(rank_level(Rank::Number(Number::Ace)), 14);
+        assert_eq!(rank_level(Rank::NoTrump), 15);
     }
 
     #[test]
@@ -596,9 +718,10 @@ mod tests {
     }
 
     #[test]
-    fn finding_friends_ignores_won_flag() {
-        // Tiers come from points only; a player can win the game on the team
-        // while scoring 0 trick points.
+    fn finding_friends_scores_zero_per_game() {
+        // Finding Friends points come from the session settlement, not
+        // from per-game trick points: every game scores 0, whatever the
+        // trick points or the winner.
         let tiers = compute_tier_points(
             &GameMode::FindingFriends {
                 num_friends: 1,
@@ -613,10 +736,7 @@ mod tests {
             0,
             0,
         );
-        assert_eq!(tiers[&PlayerID(0)], 0);
-        assert_eq!(tiers[&PlayerID(1)], 2);
-        assert_eq!(tiers[&PlayerID(2)], 1);
-        assert_eq!(tiers[&PlayerID(3)], 1);
+        assert!(tiers.values().all(|t| *t == 0));
     }
 
     #[test]

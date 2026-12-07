@@ -3257,7 +3257,7 @@
           "format": "int"
         },
         "tier_points": {
-          "description": "Tier points earned this game: Finding Friends 2/1/0, Tractor 1/0 (1 each on a tie).",
+          "description": "Tier points earned this game: Tractor 1/0 (1 each on a tie). Finding Friends awards 0 per game — its points come from the session settlement (see [`session_tier_points`]).",
           "default": 0,
           "type": "integer",
           "format": "int8"
@@ -3289,6 +3289,15 @@
         "is_landlord": {
           "type": "boolean"
         },
+        "new_rank": {
+          "description": "This player's level after this game (post-advancement): the level they carry into the next game. Session settlement tiers on this, not on `rank` — `rank` is one game behind whenever the player advanced in this game.\n\nKnown limitation: when a player wraps past NoTrump back to 2 (metalevel + 1), this reads 2 — the metalevel is not in this message, so settlement cannot tell a wrapped 2 from a plain 2. Reaching that takes many sessions at the top and is left alone.",
+          "default": "2",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Rank"
+            }
+          ]
+        },
         "points_collected": {
           "description": "Trick points this player collected this game (5 = 5, 10/K = 10). Filled in by `finish_game()`; defaults to 0 when the result is built by `compute_player_level_deltas()` directly.",
           "default": 0,
@@ -3296,7 +3305,12 @@
           "format": "int"
         },
         "rank": {
-          "$ref": "#/definitions/Rank"
+          "description": "This player's level before this game (pre-advancement).",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Rank"
+            }
+          ]
         },
         "ranks_up": {
           "type": "integer",
@@ -3608,6 +3622,29 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/Champion"
+          }
+        },
+        "last_game_at": {
+          "description": "Unix timestamp (seconds) of the last finished game recorded in this room (0 when no game has been recorded yet).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "last_settle_at": {
+          "description": "Unix timestamp (seconds) of the last session settlement (0 = never settled).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "latest_levels": {
+          "description": "Latest-known level (rank number from [`rank_level`]: 2..14, 15 for NoTrump) per player, from the most recent finished game they played in this room. Session settlement tiers on these levels: a player who left early keeps the level of their last game, and a player who never finished a game has no entry and is excluded from settlement. Persists with the board file across restarts.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int8"
           }
         },
         "merges": {

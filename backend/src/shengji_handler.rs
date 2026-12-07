@@ -551,6 +551,31 @@ async fn handle_user_action<S: Storage<VersionedGame, E>, E: Send>(
                 }
             }
         }
+        UserMessage::SettleWinnerBoard => {
+            // Anyone in the room may settle the session (same trust model
+            // as clear/merge); the UI double-confirms. A settle with
+            // nothing new to award is a no-op and the current board is
+            // broadcast unchanged.
+            match winner_board_store.settle_session(room_name) {
+                Some(board) => {
+                    backend_storage
+                        .publish(
+                            room_name.as_bytes().to_vec(),
+                            GameMessage::WinnerBoard { board },
+                        )
+                        .await?;
+                }
+                None => {
+                    let _ = backend_storage
+                        .publish_to_single_subscriber(
+                            room_name.as_bytes().to_vec(),
+                            ws_id,
+                            GameMessage::Error("This room has no winner board yet".to_string()),
+                        )
+                        .await;
+                }
+            }
+        }
     }
     Ok(())
 }

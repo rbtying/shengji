@@ -68,6 +68,11 @@ pub enum UserMessage {
     /// Undo the most recent winner-board merge in this room
     /// (last-in-first-out). Only the latest merge can be undone.
     UndoWinnerBoardMerge,
+    /// Settle the current session's winner-board points (manual
+    /// "Settle tonight"). Awards 2/1/0 by each player's latest-known
+    /// level; a no-op when nothing new has been played since the last
+    /// settle.
+    SettleWinnerBoard,
 }
 
 #[derive(Clone, Serialize)]

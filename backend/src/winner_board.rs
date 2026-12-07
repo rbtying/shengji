@@ -26,10 +26,14 @@ use shengji_core::game_state::play_phase::PlayerGameFinishedResult;
 use shengji_core::settings::GameModeSettings;
 use shengji_core::winner_board::pick_champion;
 use shengji_core::winner_board::{
-    Champion, GameBoardEntry, MergePoolSnapshot, MergeRecord, Period, PeriodKind, PeriodPool,
-    PlayerBoardStats, PlayerGameBoard, RoomWinnerBoard, MAX_CHAMPIONS, MAX_MERGE_RECORDS,
-    MAX_RECENT_GAMES,
+    rank_level, session_tier_points, Champion, GameBoardEntry, MergePoolSnapshot, MergeRecord,
+    Period, PeriodKind, PeriodPool, PlayerBoardStats, PlayerGameBoard, RoomWinnerBoard,
+    MAX_CHAMPIONS, MAX_MERGE_RECORDS, MAX_RECENT_GAMES,
 };
+
+/// Idle gap after which the next finished game auto-settles the previous
+/// session first (lazy auto-settle): 6 hours.
+const AUTO_SETTLE_GAP_SECS: u64 = 6 * 3600;
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -98,6 +102,46 @@ fn rollover_locked(board: &mut RoomWinnerBoard, now: u64) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Settle one session on `board` (caller holds the store lock).
+/// Returns whether anything changed (rollover and/or points awarded).
+///
+/// - Rolls over first, like every other board touch: points land in the
+///   current periods.
+/// - No-op when there is nothing new to settle
+///   (`last_game_at <= last_settle_at`), or when no player has a
+///   recorded level yet.
+/// - Otherwise tiers the stored latest-known levels with
+///   [`session_tier_points`] and adds 2/1/0 to each player's
+///   month/quarter/year pool points (points only — games and wins are
+///   untouched), then stamps `last_settle_at`.
+fn settle_locked(board: &mut RoomWinnerBoard, now: u64) -> bool {
+    let rolled = rollover_locked(board, now);
+    if board.last_game_at <= board.last_settle_at || board.latest_levels.is_empty() {
+        return rolled;
+    }
+    let levels: Vec<(String, isize)> = board
+        .latest_levels
+        .iter()
+        .map(|(name, level)| (name.clone(), *level as isize))
+        .collect();
+    let tiers = session_tier_points(&levels);
+    for (name, points) in &tiers {
+        for pool in [&mut board.month, &mut board.quarter, &mut board.year] {
+            let stats = pool
+                .players
+                .entry(name.clone())
+                .or_insert_with(|| PlayerBoardStats {
+                    name: name.clone(),
+                    ..PlayerBoardStats::default()
+                });
+            stats.points += *points as i32;
+        }
+    }
+    board.last_settle_at = now;
+    board.updated_at = now;
+    true
 }
 
 /// Thread-safe, file-backed store of all room winner boards.
@@ -211,6 +255,17 @@ impl WinnerBoardStore {
         let board = boards
             .entry(room_name.to_owned())
             .or_insert_with(|| RoomWinnerBoard::new(room_name.to_owned(), now));
+        // Lazy auto-settle: if the previous game ended over 6 hours ago
+        // and there are games since the last settle, settle the previous
+        // session first — using the stored latest-known levels (last
+        // session's levels, before this game) — then record this game.
+        // `settle_locked` rolls over first, so the record's own rollover
+        // below is a no-op when a settle just ran.
+        if now.saturating_sub(board.last_game_at) > AUTO_SETTLE_GAP_SECS
+            && board.last_game_at > board.last_settle_at
+        {
+            settle_locked(board, now);
+        }
         // A game in a new period first crowns the outgoing periods'
         // champions and resets their pools, then lands in the fresh pools.
         rollover_locked(board, now);
@@ -257,6 +312,16 @@ impl WinnerBoardStore {
         // iteration order.
         per_player.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // Latest-known level per player for session settlement: the level
+        // after this game (`new_rank`), not the pre-game level. A player
+        // who leaves after this game keeps this level for the settle.
+        for (name, r) in result.iter() {
+            board
+                .latest_levels
+                .insert(name.clone(), rank_level(r.new_rank) as i8);
+        }
+        board.last_game_at = now;
+
         board.recent_games.push_back(GameBoardEntry {
             game_index,
             period: month_period,
@@ -277,6 +342,31 @@ impl WinnerBoardStore {
                 "error" => format!("{e:?}"), "path" => self.path.display().to_string());
         }
         out
+    }
+
+    /// Settle the current session's points in a room (manual "Settle
+    /// tonight"). Awards 2/1/0 by each player's latest-known level; a
+    /// no-op (the current board, unchanged) when nothing new has been
+    /// played since the last settle. The caller broadcasts the returned
+    /// board. Returns `None` when the room has no board yet.
+    pub fn settle_session(&self, room_name: &str) -> Option<RoomWinnerBoard> {
+        self.settle_session_at(room_name, now_unix_secs())
+    }
+
+    /// [`settle_session`] with an explicit timestamp, so tests can drive
+    /// period boundaries without waiting for the calendar.
+    pub fn settle_session_at(&self, room_name: &str, now: u64) -> Option<RoomWinnerBoard> {
+        let mut boards = self.inner.lock().unwrap();
+        let board = boards.get_mut(room_name)?;
+        let changed = settle_locked(board, now);
+        let out = board.clone();
+        if changed {
+            if let Err(e) = save_to_disk_locked(&boards, &self.path) {
+                error!(self.logger, "Failed to save winner boards to disk";
+                    "error" => format!("{e:?}"), "path" => self.path.display().to_string());
+            }
+        }
+        Some(out)
     }
 
     /// Merge one player's entry into another's (e.g. after a name change).
@@ -354,6 +444,17 @@ impl WinnerBoardStore {
             &mut keep_before.year,
             &mut merge_before.year,
         );
+
+        // The merged-away name's latest-known level carries over to the
+        // kept name (same person, new name); the kept name's own level
+        // wins when both exist. Without this a later settle would award
+        // points to a name that no longer has a board entry.
+        if let Some(level) = board.latest_levels.remove(merge_name) {
+            board
+                .latest_levels
+                .entry(keep_name.to_owned())
+                .or_insert(level);
+        }
 
         // Snapshot the recent games this merge renames, so undo can restore
         // them exactly (including games where both names played and the two
@@ -707,6 +808,7 @@ fn save_to_disk_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shengji_mechanics::types::{Number, Rank};
     use slog::o;
 
     fn test_logger() -> Logger {
@@ -734,6 +836,7 @@ mod tests {
                 ranks_up: 1,
                 confetti: false,
                 rank: Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: Rank::Number(shengji_mechanics::types::Number::Three),
                 points_collected: 100,
                 tier_points: 1,
             },
@@ -747,6 +850,7 @@ mod tests {
                 ranks_up: 1,
                 confetti: false,
                 rank: Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: Rank::Number(shengji_mechanics::types::Number::Three),
                 points_collected: 90,
                 tier_points: 1,
             },
@@ -760,6 +864,7 @@ mod tests {
                 ranks_up: 0,
                 confetti: false,
                 rank: Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: Rank::Number(shengji_mechanics::types::Number::Two),
                 points_collected: 40,
                 tier_points: 0,
             },
@@ -773,6 +878,7 @@ mod tests {
                 ranks_up: 0,
                 confetti: false,
                 rank: Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: Rank::Number(shengji_mechanics::types::Number::Two),
                 points_collected: 30,
                 tier_points: 0,
             },
@@ -797,6 +903,7 @@ mod tests {
                         ranks_up: 0,
                         confetti: false,
                         rank: Rank::Number(shengji_mechanics::types::Number::Two),
+                        new_rank: Rank::Number(shengji_mechanics::types::Number::Two),
                         points_collected: *points,
                         tier_points: *tier,
                     },
@@ -818,11 +925,63 @@ mod tests {
                 ranks_up: 1,
                 confetti: false,
                 rank: shengji_mechanics::types::Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: shengji_mechanics::types::Rank::Number(
+                    shengji_mechanics::types::Number::Three,
+                ),
                 points_collected: 80,
                 tier_points: 2,
             },
         );
         second
+    }
+
+    /// A level number as a `Rank` (2..14; J = 11, Q = 12, K = 13, A = 14).
+    fn level(n: isize) -> Rank {
+        match n {
+            2 => Rank::Number(Number::Two),
+            3 => Rank::Number(Number::Three),
+            4 => Rank::Number(Number::Four),
+            5 => Rank::Number(Number::Five),
+            6 => Rank::Number(Number::Six),
+            7 => Rank::Number(Number::Seven),
+            8 => Rank::Number(Number::Eight),
+            9 => Rank::Number(Number::Nine),
+            10 => Rank::Number(Number::Ten),
+            11 => Rank::Number(Number::Jack),
+            12 => Rank::Number(Number::Queen),
+            13 => Rank::Number(Number::King),
+            14 => Rank::Number(Number::Ace),
+            _ => panic!("test level out of range: {}", n),
+        }
+    }
+
+    /// A finished Finding Friends game from (name, won, pre-game rank,
+    /// post-game rank). Per-game tier points are 0, as a real Finding
+    /// Friends finish produces now (points come from the session
+    /// settlement). `ranks_up` is 1 exactly when the player advanced in
+    /// this game, so the fixture stays coherent.
+    fn ff_result(
+        entries: &[(&str, bool, Rank, Rank)],
+    ) -> HashMap<String, PlayerGameFinishedResult> {
+        entries
+            .iter()
+            .map(|(name, won, rank, new_rank)| {
+                (
+                    name.to_string(),
+                    PlayerGameFinishedResult {
+                        won_game: *won,
+                        is_defending: *won,
+                        is_landlord: false,
+                        ranks_up: (*rank != *new_rank) as usize,
+                        confetti: false,
+                        rank: *rank,
+                        new_rank: *new_rank,
+                        points_collected: 0,
+                        tier_points: 0,
+                    },
+                )
+            })
+            .collect()
     }
 
     // Fixed timestamps (UTC) so period boundaries are deterministic:
@@ -1344,6 +1503,9 @@ mod tests {
                 ranks_up: 0,
                 confetti: false,
                 rank: shengji_mechanics::types::Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: shengji_mechanics::types::Rank::Number(
+                    shengji_mechanics::types::Number::Two,
+                ),
                 points_collected: 10,
                 tier_points: 0,
             },
@@ -1503,6 +1665,9 @@ mod tests {
                 ranks_up: 1,
                 confetti: false,
                 rank: shengji_mechanics::types::Rank::Number(shengji_mechanics::types::Number::Two),
+                new_rank: shengji_mechanics::types::Rank::Number(
+                    shengji_mechanics::types::Number::Three,
+                ),
                 points_collected: 70,
                 tier_points: 1,
             },
@@ -1568,7 +1733,9 @@ mod tests {
             .merge_players_at("abcdefghijklmnop", "Alicia", "Alice", DEC_2026)
             .unwrap();
         // A January game rolls all three pools over and crowns the merged
-        // December standings (Alicia, 3 points) as champion.
+        // December standings (Alicia, 3 points) as champion. Recording it
+        // also auto-settles the unsettled December session (Alicia 2,
+        // Bob 2) into the fresh January pools.
         store.record_finished_game_at(
             "abcdefghijklmnop",
             &sample_result(),
@@ -1590,7 +1757,12 @@ mod tests {
         // The January pool is untouched by the undo.
         assert_eq!(undone.year.players["Alice"].games, 1);
         assert_eq!(undone.year.players["Alice"].points, 1);
-        assert!(!undone.year.players.contains_key("Alicia"));
+        // Alicia is in the January year pool with 2 points and 0 games:
+        // the auto-settle above awarded her the December session's
+        // points in the fresh pools, and the undo (which skips rolled
+        // pools) correctly leaves those settle points alone.
+        assert_eq!(undone.year.players["Alicia"].points, 2);
+        assert_eq!(undone.year.players["Alicia"].games, 0);
         // The crowned champions are permanent: undo does not uncrown.
         assert_eq!(undone.champions.len(), 3);
         // Game 1's detail lists Alice again.
@@ -1634,6 +1806,9 @@ mod tests {
         );
         // Merging folds Alice's November stats into Alicia in the quarter
         // and year pools; the December month pool only ever saw Alicia.
+        // (Alice's quarter points are 3, not 1: recording the December
+        // game auto-settled the unsettled November session first,
+        // awarding her 2 points in the quarter pool.)
         let merged = store
             .merge_players_at("abcdefghijklmnop", "Alicia", "Alice", DEC_2026)
             .unwrap();
@@ -1641,7 +1816,7 @@ mod tests {
         assert!(!merged.month.players.contains_key("Alice"));
         assert_eq!(merged.quarter.players["Alicia"].games, 2);
         assert_eq!(merged.quarter.players["Alicia"].wins, 2);
-        assert_eq!(merged.quarter.players["Alicia"].points, 3);
+        assert_eq!(merged.quarter.players["Alicia"].points, 5);
         assert!(!merged.quarter.players.contains_key("Alice"));
         assert_eq!(merged.year.players["Alicia"].games, 2);
         assert!(!merged.year.players.contains_key("Alice"));
@@ -1722,5 +1897,319 @@ mod tests {
         let _ = fs::remove_file(&path);
         let store = WinnerBoardStore::load_from(path.clone(), test_logger());
         assert_eq!(store.get_board("abcdefghijklmnop"), None);
+    }
+
+    #[test]
+    fn settle_session_awards_anchor_points_once() {
+        let path = unique_path("settle-once");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        let ff = GameModeSettings::FindingFriends {
+            num_friends: Some(1),
+        };
+        // Two games: Alice climbs 8 -> 9 -> 10, Bob stays 8, Carol
+        // climbs 6 -> 7, Dave stays 5.
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(8), level(9)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(9), level(10)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", true, level(6), level(7)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        // No per-game points in Finding Friends yet.
+        let before = store.get_board_at("abcdefghijklmnop", DEC_2026).unwrap();
+        assert!(before.year.players.values().all(|p| p.points == 0));
+        // Settle: levels [10, 8, 7, 5] -> Alice 2, Bob 1, Carol 1, Dave 0.
+        let settled = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026)
+            .unwrap();
+        assert_eq!(settled.last_settle_at, DEC_2026);
+        assert_eq!(settled.last_game_at, DEC_2026);
+        for pool in [&settled.month, &settled.quarter, &settled.year] {
+            assert_eq!(pool.players["Alice"].points, 2);
+            assert_eq!(pool.players["Bob"].points, 1);
+            assert_eq!(pool.players["Carol"].points, 1);
+            assert_eq!(pool.players["Dave"].points, 0);
+            // Settle touches points only: games and wins are untouched.
+            assert_eq!(pool.players["Alice"].games, 2);
+            assert_eq!(pool.players["Alice"].wins, 2);
+            assert_eq!(pool.players["Bob"].wins, 1);
+            assert_eq!(pool.players["Carol"].wins, 1);
+            assert_eq!(pool.players["Dave"].games, 2);
+            assert_eq!(pool.players["Dave"].wins, 0);
+        }
+        // Settling again with nothing new played is a no-op.
+        let again = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026)
+            .unwrap();
+        assert_eq!(again.year.players["Alice"].points, 2);
+        assert_eq!(again.year.players["Bob"].points, 1);
+        assert_eq!(again.last_settle_at, DEC_2026);
+        // A room with no board has nothing to settle.
+        assert_eq!(store.settle_session_at("0123456789abcdef", DEC_2026), None);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settle_session_early_leaver_included() {
+        // A player who leaves after the first game is common at first:
+        // they still settle on the level of that game.
+        let path = unique_path("settle-leaver");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        let ff = GameModeSettings::FindingFriends {
+            num_friends: Some(1),
+        };
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(8), level(9)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        // Game 2 without Dave: he left after game 1.
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(9), level(10)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", true, level(6), level(7)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        let settled = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026)
+            .unwrap();
+        // Dave's game-1 level (5) is still in the computation: without
+        // it the median would be 8 and Carol would score 0, not 1.
+        assert_eq!(settled.year.players["Carol"].points, 1);
+        assert_eq!(settled.year.players["Alice"].points, 2);
+        assert_eq!(settled.year.players["Bob"].points, 1);
+        assert_eq!(settled.year.players["Dave"].points, 0);
+        // Dave keeps his game-1 record: 1 game, 0 wins.
+        assert_eq!(settled.year.players["Dave"].games, 1);
+        assert_eq!(settled.year.players["Dave"].wins, 0);
+        assert_eq!(settled.year.players["Alice"].games, 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settle_uses_post_advancement_rank() {
+        // The settle must tier on the level AFTER the game, not the
+        // pre-game rank in `PlayerGameFinishedResult.rank`: Alice
+        // advanced 7 -> 8 in this game, so she settles as an 8 (2
+        // points), not as a 7 (which would be 1 point).
+        let path = unique_path("settle-new-rank");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(7), level(8)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(8), level(8)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            GameModeSettings::FindingFriends {
+                num_friends: Some(1),
+            },
+            false,
+            DEC_2026,
+        );
+        let settled = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026)
+            .unwrap();
+        assert_eq!(settled.year.players["Alice"].points, 2);
+        assert_eq!(settled.year.players["Bob"].points, 2);
+        assert_eq!(settled.year.players["Carol"].points, 2);
+        assert_eq!(settled.year.players["Dave"].points, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settle_session_excludes_merged_away_name() {
+        let path = unique_path("settle-merged");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(8), level(9)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            GameModeSettings::FindingFriends {
+                num_friends: Some(1),
+            },
+            false,
+            DEC_2026,
+        );
+        // Dave changes name to Carol's entry: keep Carol.
+        store
+            .merge_players_at("abcdefghijklmnop", "Carol", "Dave", DEC_2026)
+            .unwrap();
+        let settled = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026)
+            .unwrap();
+        // Levels [9, 8, 6] -> Alice 2, Bob 1, Carol 0; Dave is gone and
+        // the settle must not resurrect him in any pool.
+        assert_eq!(settled.year.players["Alice"].points, 2);
+        assert_eq!(settled.year.players["Bob"].points, 1);
+        assert_eq!(settled.year.players["Carol"].points, 0);
+        for pool in [&settled.month, &settled.quarter, &settled.year] {
+            assert!(!pool.players.contains_key("Dave"));
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lazy_auto_settle_after_idle_gap() {
+        let path = unique_path("auto-settle");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        let ff = GameModeSettings::FindingFriends {
+            num_friends: Some(1),
+        };
+        // Session 1: two games in the evening.
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(8), level(9)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", false, level(9), level(9)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", true, level(6), level(7)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        // 7 hours later the next game starts a new session: the previous
+        // session auto-settles first, on the OLD levels [9, 8, 7, 5].
+        let after_gap = store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(9), level(10)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", false, level(7), level(7)),
+                ("Dave", true, level(5), level(6)),
+            ]),
+            ff,
+            false,
+            DEC_2026 + 7 * 3600,
+        );
+        assert_eq!(after_gap.year.players["Alice"].points, 2);
+        assert_eq!(after_gap.year.players["Bob"].points, 1);
+        assert_eq!(after_gap.year.players["Carol"].points, 1);
+        assert_eq!(after_gap.year.players["Dave"].points, 0);
+        assert_eq!(after_gap.year.players["Alice"].games, 3);
+        assert_eq!(after_gap.last_settle_at, DEC_2026 + 7 * 3600);
+        assert_eq!(after_gap.last_game_at, DEC_2026 + 7 * 3600);
+        // One hour later: same session continues, no second auto-settle.
+        let an_hour_later = store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", false, level(10), level(10)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", false, level(7), level(7)),
+                ("Dave", false, level(6), level(6)),
+            ]),
+            ff,
+            false,
+            DEC_2026 + 8 * 3600,
+        );
+        assert_eq!(an_hour_later.year.players["Alice"].points, 2);
+        assert_eq!(an_hour_later.year.players["Alice"].games, 4);
+        assert_eq!(an_hour_later.last_settle_at, DEC_2026 + 7 * 3600);
+        // Manual settle now awards the new session once, on the latest
+        // levels [10, 8, 7, 6]: Alice 2, Bob 1, Carol 1, Dave 0.
+        let settled = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026 + 8 * 3600)
+            .unwrap();
+        assert_eq!(settled.year.players["Alice"].points, 4);
+        assert_eq!(settled.year.players["Bob"].points, 2);
+        assert_eq!(settled.year.players["Carol"].points, 2);
+        assert_eq!(settled.year.players["Dave"].points, 0);
+        // And settling again right away changes nothing.
+        let again = store
+            .settle_session_at("abcdefghijklmnop", DEC_2026 + 8 * 3600)
+            .unwrap();
+        assert_eq!(again.year.players["Alice"].points, 4);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lazy_auto_settle_short_gap_does_not_trigger() {
+        let path = unique_path("auto-settle-short");
+        let _ = fs::remove_file(&path);
+        let store = WinnerBoardStore::load_from(path.clone(), test_logger());
+        let ff = GameModeSettings::FindingFriends {
+            num_friends: Some(1),
+        };
+        store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", true, level(8), level(9)),
+                ("Bob", true, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026,
+        );
+        // 3 hours later is still the same session: no auto-settle.
+        let board = store.record_finished_game_at(
+            "abcdefghijklmnop",
+            &ff_result(&[
+                ("Alice", false, level(9), level(9)),
+                ("Bob", false, level(8), level(8)),
+                ("Carol", false, level(6), level(6)),
+                ("Dave", false, level(5), level(5)),
+            ]),
+            ff,
+            false,
+            DEC_2026 + 3 * 3600,
+        );
+        assert!(board.year.players.values().all(|p| p.points == 0));
+        assert_eq!(board.year.players["Alice"].games, 2);
+        assert_eq!(board.last_settle_at, 0);
+        let _ = fs::remove_file(&path);
     }
 }

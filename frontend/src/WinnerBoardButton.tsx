@@ -44,6 +44,7 @@ const WinnerBoardButton = (): JSX.Element => {
             })
           }
           onUndo={() => send("UndoWinnerBoardMerge")}
+          onSettle={() => send("SettleWinnerBoard")}
         />
       </ReactModal>
     </>

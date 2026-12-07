@@ -11,7 +11,7 @@ use shengji_mechanics::scoring::{compute_level_deltas, next_threshold_reachable,
 use shengji_mechanics::trick::{
     PlayCards, PlayCardsMessage, PlayedCards, Trick, TrickEnded, TrickUnit,
 };
-use shengji_mechanics::types::{Card, PlayerID, Rank, Trump};
+use shengji_mechanics::types::{Card, Number, PlayerID, Rank, Trump};
 
 use crate::message::MessageVariant;
 use crate::settings::{
@@ -31,6 +31,13 @@ macro_rules! bail_unwrap {
     };
 }
 
+/// Default for `PlayerGameFinishedResult::new_rank` when reading a
+/// GameFinished message written before the field existed: 2, the
+/// starting level. (`Rank` has no `Default` impl of its own.)
+fn default_new_rank() -> Rank {
+    Rank::Number(Number::Two)
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
 pub struct PlayerGameFinishedResult {
     pub won_game: bool,
@@ -38,7 +45,19 @@ pub struct PlayerGameFinishedResult {
     pub is_landlord: bool,
     pub ranks_up: usize,
     pub confetti: bool,
+    /// This player's level before this game (pre-advancement).
     pub rank: Rank,
+    /// This player's level after this game (post-advancement): the level
+    /// they carry into the next game. Session settlement tiers on this,
+    /// not on `rank` — `rank` is one game behind whenever the player
+    /// advanced in this game.
+    ///
+    /// Known limitation: when a player wraps past NoTrump back to 2
+    /// (metalevel + 1), this reads 2 — the metalevel is not in this
+    /// message, so settlement cannot tell a wrapped 2 from a plain 2.
+    /// Reaching that takes many sessions at the top and is left alone.
+    #[serde(default = "default_new_rank")]
+    pub new_rank: Rank,
     /// Trick points this player collected this game (5 = 5, 10/K = 10).
     /// Filled in by `finish_game()`; defaults to 0 when the result is built
     /// by `compute_player_level_deltas()` directly.
@@ -465,6 +484,11 @@ impl PlayPhase {
                             && is_defending
                             && initial_rank == max_rank,
                         rank: initial_rank,
+                        // Post-advancement level: `player.rank()` here is
+                        // already past the bump loop above, so this is the
+                        // level the player carries into the next game.
+                        // (The `rank` field above is the pre-game level.)
+                        new_rank: player.rank(),
                         // `finish_game()` fills these in from the trick
                         // points once the full game is settled; callers that
                         // use this function directly (tests) get 0s.
