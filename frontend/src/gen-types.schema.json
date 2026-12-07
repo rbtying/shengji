@@ -869,6 +869,51 @@
         }
       }
     },
+    "Champion": {
+      "description": "One crowned champion, kept forever on the champions wall. Period points reset (monthly, quarterly, yearly), but champions are the permanent record: the yearly reset clears the pools, never the wall.",
+      "type": "object",
+      "properties": {
+        "crowned_at": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "games": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "period": {
+          "default": {
+            "index": 0,
+            "kind": "Month",
+            "year": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Period"
+            }
+          ]
+        },
+        "points": {
+          "default": 0,
+          "type": "integer",
+          "format": "int32"
+        },
+        "wins": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
     "CompoundFormats": {
       "description": "Configuration for compound/exotic trick formats.",
       "type": "object",
@@ -1403,6 +1448,62 @@
         "PointCardNotAllowed"
       ]
     },
+    "GameBoardEntry": {
+      "description": "One settled game, as shown in the board's recent-games detail.",
+      "type": "object",
+      "properties": {
+        "ended_early": {
+          "description": "Whether the game was ended early (`EndGameEarly`).",
+          "default": false,
+          "type": "boolean"
+        },
+        "finished_at": {
+          "description": "Unix timestamp (seconds) when the game finished.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "game_index": {
+          "description": "The room's n-th recorded game in the current year, starting at 1. The counter resets with the yearly reset.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "landlord_won": {
+          "description": "Whether the landlord team won.",
+          "default": false,
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "\"Tractor\" or \"FindingFriends\".",
+          "default": "",
+          "type": "string"
+        },
+        "per_player": {
+          "description": "Per-player results for this game.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PlayerGameBoard"
+          }
+        },
+        "period": {
+          "description": "The month this game was played in (used to filter recent games by period; quarter and year membership derive from it).",
+          "default": {
+            "index": 0,
+            "kind": "Month",
+            "year": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Period"
+            }
+          ]
+        }
+      }
+    },
     "GameMessage": {
       "oneOf": [
         {
@@ -1530,6 +1631,22 @@
               "properties": {
                 "target": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["WinnerBoard"],
+          "properties": {
+            "WinnerBoard": {
+              "type": "object",
+              "required": ["board"],
+              "properties": {
+                "board": {
+                  "$ref": "#/definitions/RoomWinnerBoard"
                 }
               }
             }
@@ -1782,6 +1899,160 @@
     },
     "MaxRank": {
       "$ref": "#/definitions/Rank"
+    },
+    "MergePoolSnapshot": {
+      "description": "One player's stats in each of the three current pools, as they were just before a merge. Stored per merge so undo can restore every pool.",
+      "type": "object",
+      "properties": {
+        "month": {
+          "default": {
+            "games": 0,
+            "last_played_game": 0,
+            "name": "",
+            "points": 0,
+            "wins": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PlayerBoardStats"
+            }
+          ]
+        },
+        "quarter": {
+          "default": {
+            "games": 0,
+            "last_played_game": 0,
+            "name": "",
+            "points": 0,
+            "wins": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PlayerBoardStats"
+            }
+          ]
+        },
+        "year": {
+          "default": {
+            "games": 0,
+            "last_played_game": 0,
+            "name": "",
+            "points": 0,
+            "wins": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PlayerBoardStats"
+            }
+          ]
+        }
+      }
+    },
+    "MergeRecord": {
+      "description": "One manual merge of two board entries (after a name change), kept so the most recent merge can be undone.\n\nUndo is subtractive, not a full restore: in each pool, the kept entry has the merged contribution subtracted (so games played after the merge are kept), the merged-away entry is re-inserted from `merge_before`, and the recent games listed in `affected_games` are restored from their pre-merge snapshots. Undo is only ever offered for the last record in `RoomWinnerBoard::merges` (last-in-first-out).",
+      "type": "object",
+      "properties": {
+        "affected_games": {
+          "description": "Pre-merge snapshots of the recent games whose details were renamed by this merge (full entries, so undo can restore them exactly). Games played after the merge are not listed here and are untouched by undo.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GameBoardEntry"
+          }
+        },
+        "keep_before": {
+          "description": "`keep_name`'s per-pool stats just before the merge.",
+          "default": {
+            "month": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            },
+            "quarter": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            },
+            "year": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            }
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/MergePoolSnapshot"
+            }
+          ]
+        },
+        "keep_name": {
+          "description": "Name that survived the merge.",
+          "default": "",
+          "type": "string"
+        },
+        "merge_before": {
+          "description": "`merge_name`'s per-pool stats just before the merge. A pool the merged-away player never played in holds a default (zero-game) entry.",
+          "default": {
+            "month": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            },
+            "quarter": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            },
+            "year": {
+              "games": 0,
+              "last_played_game": 0,
+              "name": "",
+              "points": 0,
+              "wins": 0
+            }
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/MergePoolSnapshot"
+            }
+          ]
+        },
+        "merge_name": {
+          "description": "Name that was folded into `keep_name` and removed.",
+          "default": "",
+          "type": "string"
+        },
+        "merged_at": {
+          "description": "Unix timestamp (seconds) when the merge happened.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "merged_in": {
+          "description": "The month the merge happened in. Undo skips any pool that has rolled over since (its contribution was crowned or discarded with the reset), and only undoes pools still in that period.",
+          "default": {
+            "index": 0,
+            "kind": "Month",
+            "year": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Period"
+            }
+          ]
+        }
+      }
     },
     "MessageVariant": {
       "oneOf": [
@@ -2545,8 +2816,14 @@
         },
         {
           "type": "object",
-          "required": ["result", "type"],
+          "required": ["ended_early", "game_mode", "result", "type"],
           "properties": {
+            "ended_early": {
+              "type": "boolean"
+            },
+            "game_mode": {
+              "$ref": "#/definitions/GameModeSettings"
+            },
             "result": {
               "type": "object",
               "additionalProperties": {
@@ -2693,6 +2970,67 @@
         },
         "trump": {
           "$ref": "#/definitions/Trump"
+        }
+      }
+    },
+    "Period": {
+      "description": "A calendar period: a month (`index` 1–12), a quarter (`index` 1–4), or a year (`index` 0).",
+      "type": "object",
+      "properties": {
+        "index": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "kind": {
+          "default": "Month",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PeriodKind"
+            }
+          ]
+        },
+        "year": {
+          "default": 0,
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "PeriodKind": {
+      "description": "The kind of a calendar period: a month, a quarter, or a year. Ordered smallest to largest so a \"bigger\" trophy can be picked with a plain comparison.",
+      "type": "string",
+      "enum": ["Month", "Quarter", "Year"]
+    },
+    "PeriodPool": {
+      "description": "One period's standings: the players who played in that period and how many games the period has seen. The board holds three of these (month, quarter, year); each finished game credits all three.",
+      "type": "object",
+      "properties": {
+        "games": {
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "period": {
+          "default": {
+            "index": 0,
+            "kind": "Month",
+            "year": 0
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/Period"
+            }
+          ]
+        },
+        "players": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/PlayerBoardStats"
+          }
         }
       }
     },
@@ -2863,6 +3201,74 @@
         }
       }
     },
+    "PlayerBoardStats": {
+      "description": "Cumulative stats for one player on a room board.",
+      "type": "object",
+      "properties": {
+        "games": {
+          "description": "Games played and settled.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "last_played_game": {
+          "description": "The `game_index` of the last game this player played in.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "points": {
+          "description": "Accumulated tier points. Only ever increases.",
+          "default": 0,
+          "type": "integer",
+          "format": "int32"
+        },
+        "wins": {
+          "description": "Games won (by team).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PlayerGameBoard": {
+      "description": "One player's result within a single settled game.",
+      "type": "object",
+      "properties": {
+        "is_landlord": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "points_collected": {
+          "description": "Trick points this player collected this game (5 = 5, 10/K = 10).",
+          "default": 0,
+          "type": "integer",
+          "format": "int"
+        },
+        "tier_points": {
+          "description": "Tier points earned this game: Tractor 1/0 (1 each on a tie). Finding Friends awards 0 per game — its points come from the session settlement (see [`session_tier_points`]).",
+          "default": 0,
+          "type": "integer",
+          "format": "int8"
+        },
+        "won": {
+          "description": "Whether this player's team won.",
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
     "PlayerGameFinishedResult": {
       "type": "object",
       "required": [
@@ -2883,13 +3289,39 @@
         "is_landlord": {
           "type": "boolean"
         },
+        "new_rank": {
+          "description": "This player's level after this game (post-advancement): the level they carry into the next game. Session settlement tiers on this, not on `rank` — `rank` is one game behind whenever the player advanced in this game.\n\nKnown limitation: when a player wraps past NoTrump back to 2 (metalevel + 1), this reads 2 — the metalevel is not in this message, so settlement cannot tell a wrapped 2 from a plain 2. Reaching that takes many sessions at the top and is left alone.",
+          "default": "2",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Rank"
+            }
+          ]
+        },
+        "points_collected": {
+          "description": "Trick points this player collected this game (5 = 5, 10/K = 10). Filled in by `finish_game()`; defaults to 0 when the result is built by `compute_player_level_deltas()` directly.",
+          "default": 0,
+          "type": "integer",
+          "format": "int"
+        },
         "rank": {
-          "$ref": "#/definitions/Rank"
+          "description": "This player's level before this game (pre-advancement).",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Rank"
+            }
+          ]
         },
         "ranks_up": {
           "type": "integer",
           "format": "uint",
           "minimum": 0.0
+        },
+        "tier_points": {
+          "description": "Tier points earned this game (see `winner_board::compute_tier_points`). Filled in by `finish_game()`; defaults to 0 otherwise.",
+          "default": 0,
+          "type": "integer",
+          "format": "int8"
         },
         "won_game": {
           "type": "boolean"
@@ -3179,6 +3611,129 @@
     },
     "Rank": {
       "type": "string"
+    },
+    "RoomWinnerBoard": {
+      "description": "The winner board for one room, keyed by room name.",
+      "type": "object",
+      "properties": {
+        "champions": {
+          "description": "Champions wall, oldest first, capped at [`MAX_CHAMPIONS`]. The only permanent record: period points reset, champions do not.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Champion"
+          }
+        },
+        "last_game_at": {
+          "description": "Unix timestamp (seconds) of the last finished game recorded in this room (0 when no game has been recorded yet).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "last_settle_at": {
+          "description": "Unix timestamp (seconds) of the last session settlement (0 = never settled).",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "latest_levels": {
+          "description": "Latest-known level (rank number from [`rank_level`]: 2..14, 15 for NoTrump) per player, from the most recent finished game they played in this room. Session settlement tiers on these levels: a player who left early keeps the level of their last game, and a player who never finished a game has no entry and is excluded from settlement. Persists with the board file across restarts.",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "int8"
+          }
+        },
+        "merges": {
+          "description": "Merge history, oldest first, capped at [`MAX_MERGE_RECORDS`]. The last entry is the most recent merge and the only one that can be undone (last-in-first-out); older entries are records only.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MergeRecord"
+          }
+        },
+        "month": {
+          "description": "This month's standings. Reset when a new month starts (the outgoing month's champion is crowned first).",
+          "default": {
+            "games": 0,
+            "period": {
+              "index": 0,
+              "kind": "Month",
+              "year": 0
+            },
+            "players": {}
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PeriodPool"
+            }
+          ]
+        },
+        "quarter": {
+          "description": "This quarter's standings. Reset when a new quarter starts.",
+          "default": {
+            "games": 0,
+            "period": {
+              "index": 0,
+              "kind": "Month",
+              "year": 0
+            },
+            "players": {}
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PeriodPool"
+            }
+          ]
+        },
+        "recent_games": {
+          "description": "Details of the most recent games, oldest first, capped at [`MAX_RECENT_GAMES`]. Shared across periods; each entry is tagged with the month it was played in, so the frontend can filter by period.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GameBoardEntry"
+          }
+        },
+        "room_name": {
+          "description": "16-character room name; the same key used to join the room.",
+          "default": "",
+          "type": "string"
+        },
+        "updated_at": {
+          "description": "Unix timestamp (seconds) of the last update.",
+          "default": 0,
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "version": {
+          "description": "File format version. Start at 1; bump when the shape changes.",
+          "default": 1,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "year": {
+          "description": "This year's standings. Reset when a new year starts, together with the month and quarter pools: the yearly reset clears all three pools, and nothing carries into the next year.",
+          "default": {
+            "games": 0,
+            "period": {
+              "index": 0,
+              "kind": "Month",
+              "year": 0
+            },
+            "players": {}
+          },
+          "allOf": [
+            {
+              "$ref": "#/definitions/PeriodPool"
+            }
+          ]
+        }
+      }
     },
     "ScoreSegment": {
       "type": "object",

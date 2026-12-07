@@ -500,6 +500,11 @@ pub struct BroadcastMessage {
 }
 
 impl BroadcastMessage {
+    /// The underlying message variant (e.g. `GameFinished`).
+    pub fn variant(&self) -> &MessageVariant {
+        &self.variant
+    }
+
     pub fn to_string<'a>(
         &'a self,
         player_name: impl Fn(PlayerID) -> Result<&'a str, Error>,

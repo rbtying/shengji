@@ -4,6 +4,7 @@ use slog::{debug, error, info, o, Logger};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use shengji_core::interactive::InteractiveGame;
+use shengji_core::message::MessageVariant;
 use shengji_mechanics::types::PlayerID;
 use shengji_types::GameMessage;
 use storage::Storage;
@@ -12,6 +13,7 @@ use crate::{
     serving_types::{JoinRoom, UserMessage, VersionedGame},
     state_dump::InMemoryStats,
     utils::{execute_immutable_operation, execute_operation},
+    winner_board::WinnerBoardStore,
     ZSTD_COMPRESSOR,
 };
 
@@ -22,8 +24,18 @@ pub async fn entrypoint<S: Storage<VersionedGame, E>, E: std::fmt::Debug + Send>
     logger: Logger,
     backend_storage: S,
     stats: Arc<Mutex<InMemoryStats>>,
+    winner_board_store: WinnerBoardStore,
 ) {
-    let _ = handle_user_connected(tx, rx, ws_id, logger, backend_storage, stats).await;
+    let _ = handle_user_connected(
+        tx,
+        rx,
+        ws_id,
+        logger,
+        backend_storage,
+        stats,
+        winner_board_store,
+    )
+    .await;
 }
 
 async fn send_to_user(
@@ -63,6 +75,7 @@ async fn handle_user_connected<S: Storage<VersionedGame, E>, E: std::fmt::Debug 
     logger: Logger,
     backend_storage: S,
     stats: Arc<Mutex<InMemoryStats>>,
+    winner_board_store: WinnerBoardStore,
 ) -> Result<(), anyhow::Error> {
     let (room, name, disable_compression) = loop {
         if let Some(msg) = rx.recv().await {
@@ -121,6 +134,7 @@ async fn handle_user_connected<S: Storage<VersionedGame, E>, E: std::fmt::Debug 
         room.clone(),
         backend_storage.clone(),
         stats.clone(),
+        winner_board_store.clone(),
     )
     .await
     .map_err(|_| anyhow::anyhow!("Failed to register user"))?;
@@ -137,6 +151,7 @@ async fn handle_user_connected<S: Storage<VersionedGame, E>, E: std::fmt::Debug 
         name,
         backend_storage.clone(),
         rx,
+        winner_board_store,
     )
     .await;
 
@@ -164,6 +179,7 @@ async fn player_subscribe_task(
                 | GameMessage::Broadcast { .. }
                 | GameMessage::Message { .. }
                 | GameMessage::Error(_)
+                | GameMessage::WinnerBoard { .. }
                 | GameMessage::Header { .. } => true,
                 GameMessage::Beep { target } | GameMessage::Kicked { target } => *target == name_,
                 GameMessage::ReadyCheck { from } => *from != name_,
@@ -201,6 +217,7 @@ async fn register_user<S: Storage<VersionedGame, E>, E: std::fmt::Debug + Send>(
     room: String,
     backend_storage: S,
     stats: Arc<Mutex<InMemoryStats>>,
+    winner_board_store: WinnerBoardStore,
 ) -> Result<(PlayerID, u64), ()> {
     let (player_id_tx, player_id_rx) = oneshot::channel();
     let logger_ = logger.clone();
@@ -248,6 +265,19 @@ async fn register_user<S: Storage<VersionedGame, E>, E: std::fmt::Debug + Send>(
         )
         .await;
 
+    // Send the room's winner board (if it has played any recorded games)
+    // so the player sees it as soon as they join.
+    if let Some(board) = winner_board_store.get_board(&room) {
+        let _ = backend_storage
+            .clone()
+            .publish_to_single_subscriber(
+                room.as_bytes().to_vec(),
+                ws_id,
+                GameMessage::WinnerBoard { board },
+            )
+            .await;
+    }
+
     if let Ok((player_id, ws_id, websockets_to_disconnect)) = player_id_rx.await {
         for id in websockets_to_disconnect {
             info!(logger, "Disconnnecting existing client"; "kicked_ws_id" => id);
@@ -268,6 +298,10 @@ async fn register_user<S: Storage<VersionedGame, E>, E: std::fmt::Debug + Send>(
     }
 }
 
+// The winner-board store is threaded through the whole connection chain;
+// these two handlers sit at the 7-argument clippy limit already, so the
+// extra store parameter is allowed here rather than restructuring them.
+#[allow(clippy::too_many_arguments)]
 async fn run_game_for_player<S: Storage<VersionedGame, E>, E: Send + std::fmt::Debug>(
     logger: Logger,
     ws_id: usize,
@@ -276,6 +310,7 @@ async fn run_game_for_player<S: Storage<VersionedGame, E>, E: Send + std::fmt::D
     name: String,
     backend_storage: S,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    winner_board_store: WinnerBoardStore,
 ) {
     debug!(logger, "Entering main game loop");
     // Handle the main game loop
@@ -290,6 +325,7 @@ async fn run_game_for_player<S: Storage<VersionedGame, E>, E: Send + std::fmt::D
                     name.clone(),
                     backend_storage.clone(),
                     msg,
+                    winner_board_store.clone(),
                 )
                 .await
                 {
@@ -319,6 +355,7 @@ async fn run_game_for_player<S: Storage<VersionedGame, E>, E: Send + std::fmt::D
     debug!(logger, "Exiting main game loop");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_user_action<S: Storage<VersionedGame, E>, E: Send>(
     logger: Logger,
     ws_id: usize,
@@ -327,6 +364,7 @@ async fn handle_user_action<S: Storage<VersionedGame, E>, E: Send>(
     name: String,
     backend_storage: S,
     msg: UserMessage,
+    winner_board_store: WinnerBoardStore,
 ) -> Result<(), E> {
     match msg {
         UserMessage::Beep => {
@@ -409,20 +447,134 @@ async fn handle_user_action<S: Storage<VersionedGame, E>, E: Send>(
             .await;
         }
         UserMessage::Action(action) => {
+            // The winner-board hook lives here: `execute_operation` does not
+            // return the produced messages, and `StartNewGame` (the only
+            // action that finishes a game) is the only action that can
+            // produce a `GameFinished` broadcast.
+            let winner_board_store = winner_board_store.clone();
+            let room_name_owned = room_name.to_owned();
             execute_operation(
                 ws_id,
                 room_name,
                 backend_storage,
                 move |game, _, _| {
-                    Ok(game
+                    let mut msgs: Vec<GameMessage> = game
                         .interact(action, caller, &logger)?
                         .into_iter()
                         .map(|(data, message)| GameMessage::Broadcast { data, message })
-                        .collect())
+                        .collect();
+                    for msg in &msgs {
+                        if let GameMessage::Broadcast { data, .. } = msg {
+                            if let MessageVariant::GameFinished {
+                                result,
+                                game_mode,
+                                ended_early,
+                            } = data.variant()
+                            {
+                                let board = winner_board_store.record_finished_game(
+                                    &room_name_owned,
+                                    result,
+                                    *game_mode,
+                                    *ended_early,
+                                );
+                                msgs.push(GameMessage::WinnerBoard { board });
+                                break;
+                            }
+                        }
+                    }
+                    Ok(msgs)
                 },
                 "handle user action",
             )
             .await;
+        }
+        UserMessage::ClearWinnerBoard { period } => {
+            // Any player may clear one period's pool (after confirming in
+            // the UI); the cleared board is broadcast so every client
+            // updates. The champions wall is never cleared.
+            let board = winner_board_store.clear_board(room_name, period);
+            backend_storage
+                .publish(
+                    room_name.as_bytes().to_vec(),
+                    GameMessage::WinnerBoard { board },
+                )
+                .await?;
+        }
+        UserMessage::MergeWinnerBoard {
+            keep_name,
+            merge_name,
+        } => {
+            // Merge is a backend operation so every client and the disk file
+            // stay consistent. Anyone in the room may do it (same trust
+            // model as the other room operations); the UI double-confirms.
+            match winner_board_store.merge_players(room_name, &keep_name, &merge_name) {
+                Ok(board) => {
+                    backend_storage
+                        .publish(
+                            room_name.as_bytes().to_vec(),
+                            GameMessage::WinnerBoard { board },
+                        )
+                        .await?;
+                }
+                Err(e) => {
+                    let _ = backend_storage
+                        .publish_to_single_subscriber(
+                            room_name.as_bytes().to_vec(),
+                            ws_id,
+                            GameMessage::Error(e),
+                        )
+                        .await;
+                }
+            }
+        }
+        UserMessage::UndoWinnerBoardMerge => {
+            // Undo is last-in-first-out and backend-side, like the merge
+            // itself; a conflict (e.g. the merged-away name was used again)
+            // errors only to the requester and changes nothing.
+            match winner_board_store.undo_last_merge(room_name) {
+                Ok(board) => {
+                    backend_storage
+                        .publish(
+                            room_name.as_bytes().to_vec(),
+                            GameMessage::WinnerBoard { board },
+                        )
+                        .await?;
+                }
+                Err(e) => {
+                    let _ = backend_storage
+                        .publish_to_single_subscriber(
+                            room_name.as_bytes().to_vec(),
+                            ws_id,
+                            GameMessage::Error(e),
+                        )
+                        .await;
+                }
+            }
+        }
+        UserMessage::SettleWinnerBoard => {
+            // Anyone in the room may settle the session (same trust model
+            // as clear/merge); the UI double-confirms. A settle with
+            // nothing new to award is a no-op and the current board is
+            // broadcast unchanged.
+            match winner_board_store.settle_session(room_name) {
+                Some(board) => {
+                    backend_storage
+                        .publish(
+                            room_name.as_bytes().to_vec(),
+                            GameMessage::WinnerBoard { board },
+                        )
+                        .await?;
+                }
+                None => {
+                    let _ = backend_storage
+                        .publish_to_single_subscriber(
+                            room_name.as_bytes().to_vec(),
+                            ws_id,
+                            GameMessage::Error("This room has no winner board yet".to_string()),
+                        )
+                        .await;
+                }
+            }
         }
     }
     Ok(())
