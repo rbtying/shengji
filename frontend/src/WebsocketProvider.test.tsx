@@ -1,3 +1,5 @@
+import { reconnectDelayMs } from "./reconnectDelay";
+
 // Tests for WebsocketProvider URL construction logic
 
 describe("WebsocketProvider URL construction", () => {
@@ -172,5 +174,33 @@ describe("WebsocketProvider URL construction", () => {
     // Empty string is truthy in JavaScript, but the code checks for undefined and null
     // So empty string would be used as-is
     expect(uri).toBe("");
+  });
+});
+
+// Tests for the auto-reconnect backoff schedule used by WebsocketProvider.
+// Note: the provider component itself cannot be mounted in this harness —
+// the jest environment is node (no DOM, no React renderer), so the
+// close -> new WebSocket -> re-join flow is verified against the live
+// server instead (see ~/workspace/shengji-deploy/DEPLOY.md). What is
+// tested here is the reconnect policy the provider follows.
+describe("reconnectDelayMs backoff schedule", () => {
+  it("starts at 1s for the first reconnect attempt", () => {
+    expect(reconnectDelayMs(0)).toBe(1000);
+  });
+
+  it("backs off to 2s, then 5s", () => {
+    expect(reconnectDelayMs(1)).toBe(2000);
+    expect(reconnectDelayMs(2)).toBe(5000);
+  });
+
+  it("caps at 10s for the fourth and every later attempt", () => {
+    expect(reconnectDelayMs(3)).toBe(10000);
+    expect(reconnectDelayMs(4)).toBe(10000);
+    expect(reconnectDelayMs(10)).toBe(10000);
+    expect(reconnectDelayMs(100)).toBe(10000);
+  });
+
+  it("clamps negative attempts to the first delay", () => {
+    expect(reconnectDelayMs(-1)).toBe(1000);
   });
 });

@@ -156,9 +156,10 @@ const Root = (): JSX.Element => {
     return (
       <>
         <p>
-          It looks like you got disconnected from the server, please refresh! If
-          the game is still ongoing, you should be able to re-join with the same
-          name and pick up where you left off.
+          It looks like you got disconnected from the server, reconnecting… If
+          the game is still ongoing, you should automatically re-join with the
+          same name and pick up where you left off. If reconnecting keeps
+          failing, please refresh!
         </p>
       </>
     );
