@@ -54,6 +54,17 @@ pub enum UserMessage {
     Beep,
     ReadyCheck,
     Ready,
+    /// Set this room's voice-chat link (a Google Meet link, pasted by a
+    /// player). Anyone may set it; it is pinned for the whole room.
+    SetVoiceLink {
+        link: String,
+    },
+    /// Clear this room's voice-chat link (ends the voice session).
+    ClearVoiceLink,
+    /// Mark the sender as in or out of the room's voice chat.
+    SetInVoice {
+        in_voice: bool,
+    },
 }
 
 #[derive(Clone, Serialize)]

@@ -306,6 +306,13 @@ export type GameMessage =
         target: string;
         [k: string]: unknown;
       };
+    }
+  | {
+      Voice: {
+        in_voice: string[];
+        link?: string | null;
+        [k: string]: unknown;
+      };
     };
 export type GameState =
   | {

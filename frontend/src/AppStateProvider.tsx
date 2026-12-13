@@ -4,6 +4,7 @@ import settings, { Settings } from "./state/Settings";
 import { GameState } from "./gen-types";
 import { Message } from "./ChatMessage";
 import { State, combineState, noPersistence } from "./State";
+import { VoiceState } from "./voice";
 import {
   stringLocalStorageState,
   numberLocalStorageState,
@@ -24,6 +25,7 @@ export interface AppState {
   messages: Message[];
   confetti: string | null;
   changeLogLastViewed: number;
+  voice: VoiceState;
 }
 
 const appState: State<AppState> = combineState({
@@ -39,6 +41,7 @@ const appState: State<AppState> = combineState({
   errors: noPersistence<string[]>(() => []),
   messages: noPersistence<Message[]>(() => []),
   confetti: noPersistence<string | null>(() => null),
+  voice: noPersistence<VoiceState>(() => ({ link: null, in_voice: [] })),
 });
 
 interface Context {
