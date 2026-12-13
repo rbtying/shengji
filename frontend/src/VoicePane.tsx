@@ -85,6 +85,17 @@ const VoicePane = (props: IProps): JSX.Element => {
       ) : (
         <>
           <p>Voice chat is on.</p>
+          <p>
+            Meeting link:{" "}
+            <a
+              href={voice.link ?? undefined}
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => onSetInVoice(true)}
+            >
+              {voice.link}
+            </a>
+          </p>
           {voice.in_voice.length > 0 ? (
             <p>In voice now: {voice.in_voice.join(", ")}.</p>
           ) : null}
@@ -106,6 +117,12 @@ const VoicePane = (props: IProps): JSX.Element => {
           <p>
             Voice is optional. The game never turns on your microphone — joining
             the meeting is your choice.
+          </p>
+          <p>
+            Tip: allow microphone access in your browser; on the Meet join
+            screen you can turn your camera off and microphone on before
+            joining. No Google account is needed — guests can join with just a
+            name.
           </p>
         </>
       )}
