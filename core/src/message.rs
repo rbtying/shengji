@@ -179,6 +179,8 @@ pub enum MessageVariant {
     GameEndedEarly,
     GameFinished {
         result: HashMap<String, PlayerGameFinishedResult>,
+        game_mode: GameModeSettings,
+        ended_early: bool,
     },
     BonusLevelEarned,
     EndOfGameSummary {
@@ -378,7 +380,7 @@ impl MessageVariant {
             RevealedCardFromKitty => format!("{} revealed a card from the bottom of the deck", n?),
             PickedUpCards => format!("{} picked up the bottom cards", n?),
             PutDownCards => format!("{} put down the bottom cards", n?),
-            GameFinished { result: _ } => "The game has finished".to_string(),
+            GameFinished { .. } => "The game has finished".to_string(),
             GameEndedEarly => format!("{} ended the game early", n?),
             BonusLevelEarned => "Landlord team earned a bonus level for defending with a smaller team".to_string(),
             EndOfGameSummary { landlord_won : true, non_landlords_points } =>
