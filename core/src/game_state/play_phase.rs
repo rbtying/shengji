@@ -11,13 +11,14 @@ use shengji_mechanics::scoring::{compute_level_deltas, next_threshold_reachable,
 use shengji_mechanics::trick::{
     PlayCards, PlayCardsMessage, PlayedCards, Trick, TrickEnded, TrickUnit,
 };
-use shengji_mechanics::types::{Card, PlayerID, Rank, Trump};
+use shengji_mechanics::types::{Card, Number, PlayerID, Rank, Trump};
 
 use crate::message::MessageVariant;
 use crate::settings::{
-    AdvancementPolicy, BackToTwoSetting, GameMode, KittyPenalty, MultipleJoinPolicy,
-    PlayTakebackPolicy, PropagatedState, ThrowPenalty,
+    AdvancementPolicy, BackToTwoSetting, GameMode, GameModeSettings, KittyPenalty,
+    MultipleJoinPolicy, PlayTakebackPolicy, PropagatedState, ThrowPenalty,
 };
+use crate::winner_board;
 
 use crate::game_state::initialize_phase::InitializePhase;
 
@@ -30,6 +31,13 @@ macro_rules! bail_unwrap {
     };
 }
 
+/// Default for `PlayerGameFinishedResult::new_rank` when reading a
+/// GameFinished message written before the field existed: 2, the
+/// starting level. (`Rank` has no `Default` impl of its own.)
+fn default_new_rank() -> Rank {
+    Rank::Number(Number::Two)
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
 pub struct PlayerGameFinishedResult {
     pub won_game: bool,
@@ -37,7 +45,28 @@ pub struct PlayerGameFinishedResult {
     pub is_landlord: bool,
     pub ranks_up: usize,
     pub confetti: bool,
+    /// This player's level before this game (pre-advancement).
     pub rank: Rank,
+    /// This player's level after this game (post-advancement): the level
+    /// they carry into the next game. Session settlement tiers on this,
+    /// not on `rank` — `rank` is one game behind whenever the player
+    /// advanced in this game.
+    ///
+    /// Known limitation: when a player wraps past NoTrump back to 2
+    /// (metalevel + 1), this reads 2 — the metalevel is not in this
+    /// message, so settlement cannot tell a wrapped 2 from a plain 2.
+    /// Reaching that takes many sessions at the top and is left alone.
+    #[serde(default = "default_new_rank")]
+    pub new_rank: Rank,
+    /// Trick points this player collected this game (5 = 5, 10/K = 10).
+    /// Filled in by `finish_game()`; defaults to 0 when the result is built
+    /// by `compute_player_level_deltas()` directly.
+    #[serde(default)]
+    pub points_collected: isize,
+    /// Tier points earned this game (see `winner_board::compute_tier_points`).
+    /// Filled in by `finish_game()`; defaults to 0 otherwise.
+    #[serde(default)]
+    pub tier_points: i8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -455,12 +484,28 @@ impl PlayPhase {
                             && is_defending
                             && initial_rank == max_rank,
                         rank: initial_rank,
+                        // Post-advancement level: `player.rank()` here is
+                        // already past the bump loop above, so this is the
+                        // level the player carries into the next game.
+                        // (The `rank` field above is the pre-game level.)
+                        new_rank: player.rank(),
+                        // `finish_game()` fills these in from the trick
+                        // points once the full game is settled; callers that
+                        // use this function directly (tests) get 0s.
+                        points_collected: 0,
+                        tier_points: 0,
                     },
                 )
             })
             .collect();
 
-        msgs.push(MessageVariant::GameFinished { result });
+        // `finish_game()` overwrites `game_mode` and `ended_early` with the
+        // real values; the defaults here only matter to direct callers.
+        msgs.push(MessageVariant::GameFinished {
+            result,
+            game_mode: GameModeSettings::default(),
+            ended_early: false,
+        });
         msgs
     }
 
@@ -611,6 +656,55 @@ impl PlayPhase {
             self.last_trick.clone(),
             self.propagated.jack_variation,
         ));
+
+        // Winner board: fill in the per-player trick points and tier points
+        // that `compute_player_level_deltas` cannot know (it never sees the
+        // tricks), plus the game mode and whether the game ended early.
+        // The `GameFinished` message is the board's only record of a game,
+        // so everything the backend needs travels in it.
+        let points_collected = winner_board::points_collected(&self.points);
+        let tier_points = winner_board::compute_tier_points(
+            &self.game_mode,
+            &self
+                .propagated
+                .players
+                .iter()
+                .map(|p| {
+                    let is_defending = self.landlords_team.contains(&p.id);
+                    (
+                        p.id,
+                        points_collected.get(&p.id).copied().unwrap_or(0),
+                        landlord_won == is_defending,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            landlord_level_bump,
+            non_landlord_level_bump,
+        );
+        let finished_game_mode = match &self.game_mode {
+            GameMode::Tractor => GameModeSettings::Tractor,
+            GameMode::FindingFriends { num_friends, .. } => GameModeSettings::FindingFriends {
+                num_friends: Some(*num_friends),
+            },
+        };
+        for msg in msgs.iter_mut() {
+            if let MessageVariant::GameFinished {
+                result,
+                game_mode,
+                ended_early,
+            } = msg
+            {
+                *game_mode = finished_game_mode;
+                *ended_early = self.game_ended_early;
+                for (name, entry) in result.iter_mut() {
+                    if let Some(player) = self.propagated.players.iter().find(|p| &p.name == name) {
+                        entry.points_collected =
+                            points_collected.get(&player.id).copied().unwrap_or(0);
+                        entry.tier_points = tier_points.get(&player.id).copied().unwrap_or(0);
+                    }
+                }
+            }
+        }
 
         let mut idx = (landlord_idx + 1) % propagated.players.len();
         let (next_landlord, next_landlord_idx) = loop {

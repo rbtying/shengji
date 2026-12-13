@@ -77,6 +77,17 @@ const headerMessageHandler: WebsocketHandler = (
   }
 };
 
+const winnerBoardHandler: WebsocketHandler = (
+  _: AppState,
+  message: GameMessage,
+) => {
+  if ("WinnerBoard" in message) {
+    return { winnerBoard: message.WinnerBoard.board };
+  } else {
+    return null;
+  }
+};
+
 let lastBeeped = performance.now();
 const beepHandler = (message: GameMessage): void => {
   if ("Beep" in message) {
@@ -168,6 +179,7 @@ const allHandlers: WebsocketHandler[] = [
   errorHandler,
   stateHandler,
   headerMessageHandler,
+  winnerBoardHandler,
   gameFinishedHandler,
 ];
 

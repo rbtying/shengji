@@ -54,6 +54,25 @@ pub enum UserMessage {
     Beep,
     ReadyCheck,
     Ready,
+    /// Clear one period's winner-board pool in this room. Only that
+    /// period's standings are reset; the champions wall is never cleared.
+    ClearWinnerBoard {
+        period: shengji_core::winner_board::PeriodKind,
+    },
+    /// Merge one player's board entry into another's (after a name change).
+    /// `keep_name` survives; `merge_name` is folded into it and removed.
+    MergeWinnerBoard {
+        keep_name: String,
+        merge_name: String,
+    },
+    /// Undo the most recent winner-board merge in this room
+    /// (last-in-first-out). Only the latest merge can be undone.
+    UndoWinnerBoardMerge,
+    /// Settle the current session's winner-board points (manual
+    /// "Settle tonight"). Awards 2/1/0 by each player's latest-known
+    /// level; a no-op when nothing new has been played since the last
+    /// settle.
+    SettleWinnerBoard,
 }
 
 #[derive(Clone, Serialize)]
